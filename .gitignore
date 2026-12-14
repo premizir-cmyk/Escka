@@ -1,0 +1,8 @@
+# не выкладывать данные и секреты на GitHub
+data/
+*.json
+*.zip
+*.tmp
+*.corrupt
+.env
+__pycache__/
