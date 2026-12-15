@@ -11,6 +11,11 @@ from datetime import datetime, timedelta, timezone
 import telebot
 from telebot import types
 
+try:
+    import fcntl          # Linux: блокировка между несколькими запущенными копиями бота
+except ImportError:
+    fcntl = None
+
 # ============================================================
 #                       НАСТРОЙКИ
 # ============================================================
@@ -55,6 +60,19 @@ AUTO_CLOSE_TIME = 3600                           # пост закрываетс
 REMINDER_BEFORE_SECONDS = 600                    # напоминание за 10 минут
 MISSED_GRACE_SECONDS = 600                       # пропущенную бронь публикуем, если опоздали до 10 мин
 
+# Сообщения в канал при остановке и возобновлении публикаций (время МСК)
+SLEEP_NOTICE_HOUR = 0        # 00:00 — «публикации приостановлены»
+WAKE_NOTICE_HOUR = 7         # 07:00 — «снеговик вышел раздавать задания»
+SLEEP_NOTICE_TEXT = (
+    "🌙 <b>Публикации приостановлены</b>\n\n"
+    "До 07:00 по МСК новых заданий не будет. Спокойной ночи! ❄️"
+)
+WAKE_NOTICE_TEXT = (
+    "☀️ <b>Доброе утро!</b>\n\n"
+    "☃️ Снеговик вышел из дома, чтобы раздавать вам задания!\n"
+    "🎁 Публикации снова открыты — выбирайте время и берите задания. 🎄"
+)
+
 MSK = timezone(timedelta(hours=3))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BANNER_PATH = os.path.join(BASE_DIR, 'banner.png')   # картинка меню; если файла нет — меню текстом
@@ -76,6 +94,7 @@ TEMPLATES_FILE = os.path.join(DATA_DIR, 'templates.json')
 DAILY_FILE = os.path.join(DATA_DIR, 'daily.json')
 STATS_FILE = os.path.join(DATA_DIR, 'stats.json')
 USERNAMES_FILE = os.path.join(DATA_DIR, 'usernames.json')
+NOTICES_FILE = os.path.join(DATA_DIR, 'notices.json')
 
 file_lock = threading.Lock()
 booking_lock = threading.RLock()
@@ -555,6 +574,50 @@ def slot_error_text(code, extra, platform, slot_ts=None):
     return "⚠️ Это время недоступно."
 
 
+class process_lock:
+    """Блокировка файлом: работает и между потоками, и между двумя запущенными копиями бота
+    (если они смотрят в одну папку данных)."""
+    def __enter__(self):
+        self.f = None
+        if fcntl:
+            try:
+                self.f = open(os.path.join(DATA_DIR, '.bookings.lock'), 'w')
+                fcntl.flock(self.f, fcntl.LOCK_EX)
+            except Exception:
+                self.f = None
+        return self
+
+    def __exit__(self, *a):
+        if self.f:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_UN)
+                self.f.close()
+            except Exception:
+                pass
+
+
+def claim_booking(ts_str):
+    """Атомарно забирает бронь на публикацию. Вернёт None, если её уже забрал другой поток или копия бота."""
+    with booking_lock, process_lock():
+        sched = load_dict(SCHEDULED_FILE)
+        info = sched.pop(ts_str, None)
+        if info is not None:
+            save_data(SCHEDULED_FILE, sched)
+        return info
+
+
+def release_booking_effects(ts_str, info):
+    """Снимает паузу площадки и возвращает резервный пост (при отмене или неудачной публикации)."""
+    with booking_lock:
+        hist = load_platform_history()
+        slot_ts = float(ts_str)
+        new = [h for h in hist if not (abs(h.get("ts", 0) - slot_ts) < 1 and h.get("user_id") == info.get("user_id"))]
+        if len(new) != len(hist):
+            save_data(PLATFORM_HISTORY_FILE, new)
+        if info.get('credit'):
+            adjust_reserve(info['user_id'], +1)
+
+
 def remove_booking(ts_str, drop_history=True):
     """drop_history=True — отмена: снимаем паузу площадки и возвращаем резервный пост."""
     with booking_lock:
@@ -986,7 +1049,11 @@ def admin_card(uid):
 # ============================================================
 #                    ФОНОВЫЕ ПОТОКИ
 # ============================================================
-def publish_scheduled(ts_str, info):
+def publish_scheduled(ts_str, info_hint):
+    # Сначала забираем бронь: если её уже взял другой поток/копия бота — тихо выходим (без дубля поста)
+    info = claim_booking(ts_str)
+    if info is None:
+        return
     uid = info['user_id']
     username = info.get('username')
     slot_num = info['slot_num']
@@ -999,11 +1066,10 @@ def publish_scheduled(ts_str, info):
         print(f"[LOG] Ошибка автопубликации: {e}", flush=True)
 
     if ids is None:
-        remove_booking(ts_str, drop_history=True)
+        release_booking_effects(ts_str, info)
         notify_user(uid, f"❌ Не удалось опубликовать пост #{slot_num} ({esc(platform)}). Бронь снята, лимит возвращён — попробуйте ещё раз.")
         return
 
-    remove_booking(ts_str, drop_history=False)  # сначала убираем бронь — защита от дублей
     try:
         if not info.get('credit') and not is_owner(uid):
             daily_inc(uid)
@@ -1023,8 +1089,9 @@ def publish_scheduled(ts_str, info):
 
 
 def cancel_missed_booking(ts_str):
-    info = remove_booking(ts_str, drop_history=True)
+    info = claim_booking(ts_str)
     if info:
+        release_booking_effects(ts_str, info)
         notify_user(info['user_id'],
                     f"⚠️ Бот был недоступен, и пост #{info['slot_num']} на <code>{fmt_hm(ts_str)} МСК</code> "
                     f"({esc(info['platform'])}) не вышел вовремя. Бронь снята, лимит возвращён — забронируйте заново.")
@@ -1075,6 +1142,37 @@ def auto_close_checker():
         except Exception as e:
             print(f"[LOG] Ошибка автозакрытия: {e}", flush=True)
         time.sleep(15)
+
+
+def send_channel_notice(text):
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(btn("🎁 Как начать работу", url=HOWTO_URL))
+    for ch in CHANNELS:
+        try:
+            bot.send_message(cid(ch), text, parse_mode="HTML", reply_markup=kb)
+        except Exception as e:
+            print(f"[LOG] Не удалось отправить сообщение в {ch}: {e}", flush=True)
+
+
+def notices_checker():
+    """В 00:00 и 07:00 МСК шлёт в канал сообщения о паузе и возобновлении (по разу в сутки)."""
+    while True:
+        try:
+            now = now_msk()
+            day = now.strftime('%Y-%m-%d')
+            for kind, hour, text in (("sleep", SLEEP_NOTICE_HOUR, SLEEP_NOTICE_TEXT),
+                                     ("wake", WAKE_NOTICE_HOUR, WAKE_NOTICE_TEXT)):
+                # окно 10 минут: если бот перезапустился рядом с этим временем, сообщение всё равно уйдёт
+                if now.hour == hour and now.minute < 10:
+                    sent = load_dict(NOTICES_FILE)
+                    if sent.get(kind) != day:
+                        sent[kind] = day
+                        save_data(NOTICES_FILE, sent)   # сначала отметка, потом отправка — без дублей
+                        send_channel_notice(text)
+                        print(f"[LOG] Отправлено сообщение в канал: {kind}", flush=True)
+        except Exception as e:
+            print(f"[LOG] Ошибка потока уведомлений: {e}", flush=True)
+        time.sleep(20)
 
 
 def make_backup_file():
@@ -1623,9 +1721,9 @@ def callback_handler(call):
     elif data == "now_publish":
         if not is_owner(uid):
             return
-        d = flow.get(uid)
+        d = flow.pop(uid, None)          # забираем сразу: повторное нажатие не создаст второй пост
         if not d or 'payment' not in d:
-            answer(call, "⚠️ Данные потеряны.", True)
+            answer(call, "⚠️ Данные потеряны или пост уже отправлен.", True)
             return
         answer(call)
         slot_num = get_next_slot_id()
@@ -1638,7 +1736,6 @@ def callback_handler(call):
             show(call, f"🚀 <b>Пост #{slot_num} опубликован вне очереди!</b>", back_kb())
         except Exception as e:
             show(call, f"❌ Ошибка публикации: {esc(e)}", back_kb())
-        flow.pop(uid, None)
 
     # ---- админы (только владельцы) ----
     elif data.startswith("adm_"):
@@ -1780,6 +1877,7 @@ def text_handler(message):
 # ============================================================
 threading.Thread(target=auto_close_checker, daemon=True).start()
 threading.Thread(target=backup_scheduler, daemon=True).start()
+threading.Thread(target=notices_checker, daemon=True).start()
 threading.Thread(target=scheduled_posts_checker, daemon=True).start()
 
 if __name__ == '__main__':
@@ -1796,5 +1894,8 @@ if __name__ == '__main__':
         try:
             bot.polling(none_stop=True, timeout=30, long_polling_timeout=30, skip_pending=True)
         except Exception as e:
+            if '409' in str(e) or 'Conflict' in str(e):
+                print("⚠️ ЗАПУЩЕНО ДВЕ КОПИИ БОТА с одним токеном (Telegram: Conflict 409). "
+                      "Остановите лишнюю на хостинге, иначе возможны дубли постов.", flush=True)
             print(f"❌ Сбой: {e}. Переподключение...", flush=True)
             time.sleep(5)
